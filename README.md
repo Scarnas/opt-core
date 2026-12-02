@@ -1,91 +1,80 @@
 # opt-core
 
-The invariant canonical solver core of a decision-automation engine.
+A small optimization library: a min-cost flow solver that knows nothing about
+the problem it is solving, plus a checker that proves each solution is optimal
+without trusting the solver.
 
-## Three-layer architecture
+It is meant to sit at the bottom of a three-layer system:
 
 ```
-AI ingestion → per-niche adapter → opt-core (this repo)
+input extraction → per-domain adapter → opt-core (this repo)
 ```
 
-1. **AI ingestion** — turns messy real-world input (documents, API dumps,
-   free text) into structured domain data for a specific niche.
-2. **Adapter** (not in this repo) — translates one niche's domain data
-   (warehouses and SKUs, clinics and appointment slots, whatever the niche
-   is) into the graph vocabulary this core understands, and translates
-   solutions back into domain terms.
-3. **Core** (`opt_core`, this repo) — a solver that knows nothing about any
-   niche. It speaks only nodes, arcs, supply, demand, cost, capacity, flow.
+1. **Input extraction** turns messy input (documents, API exports, free text)
+   into structured data for one domain.
+2. **An adapter** maps that domain's data (warehouses and SKUs, clinics and
+   appointment slots) onto a flow network, and maps the solution back.
+   One example adapter lives in `examples/`.
+3. **The core** (`src/opt_core/`) works only with nodes, arcs, supply,
+   demand, cost, capacity and flow.
 
-The dependency direction is one-way: adapters import the core; the core
-never imports an adapter and never imports anything domain-specific. It is
-built to be published as a standalone package that has no idea what problem
-it is ultimately being used to solve.
+Adapters import the core; the core never imports an adapter.
 
-## The zero-domain-vocabulary invariant
+## Design rules
 
-The core package (`src/opt_core/`) contains **zero domain words** — no
-warehouses, SKUs, stock, orders, lead times, vehicles, or any other
-adapter-owned concept. This is load-bearing, not stylistic: it's what lets
-the exact same core serve logistics, clinics, or any future niche without
-modification. Enforce it by grepping the core package for domain words on
-every change; any hit is a bug, not a style nit.
+**No domain vocabulary in the core.** `src/opt_core/` contains no words like
+warehouse, SKU, stock or vehicle, so the same package can serve logistics,
+scheduling or anything else unchanged. `scripts/check_invariants.py` scans for
+these words and fails the build if it finds one.
 
-Scaling and domain semantics are the adapter's job, never the core's. Unit
-scaling (e.g. converting float costs or fractional quantities into the
-integers this solver requires) and giving "cost" its real-world meaning
-happen in the adapter, before an instance is ever built. The core enforces
-this at the type level: `FlowNode.supply`, `FlowArc.unit_cost`, and
-`FlowArc.capacity` are `StrictInt` — a float, even a "whole" one like
-`4.0`, is rejected rather than silently coerced, so an adapter that forgot
-to scale its numbers fails loudly instead of producing a quietly-wrong plan.
+**Integers only.** `FlowNode.supply`, `FlowArc.unit_cost` and
+`FlowArc.capacity` are `StrictInt`. Converting prices or fractional quantities
+to integers is the adapter's job. Even `4.0` is rejected, so an adapter that
+forgets to scale its numbers fails immediately rather than producing a
+plausible but wrong plan.
 
-## What's here
+## Contents
 
-- `src/opt_core/canonical/min_cost_flow.py` — the first canonical column:
-  min-cost flow, which subsumes both the transportation problem and the
-  assignment problem. One solver (`solve`, backed by ortools'
-  `SimpleMinCostFlow`); `assignment` is a convenience instance-builder on
-  top of it, not a second algorithm. `validate` provides post-solve
-  sanity checks (flow conservation, capacity limits, demand accounted for).
-- `tests/` — hand-computed-optimum tests for the core solver, including the
-  "multi-donor split" case that a naive single-donor greedy heuristic gets
-  wrong but the flow solver gets right.
-- `examples/logistics_transfer/` — the logistics adapter (imports the core; is
-  not part of it). `SPEC.md` states the transfer problem formally and its exact
-  reduction to min-cost flow; `providers.py` supplies `c_ab` and `p_b` from
-  rate cards, fleet cost per km, OSRM road distance or deterministic test
-  fixtures, enforcing the linearity contract at the boundary;
-  `solve_transfer.py` solves, certifies, and aggregates the certified SKU
-  movements into executable lanes; `verify_fixture.py` checks the sandbox
-  fixture design itself. This directory is domain glue and is allowed to use
-  domain words; the core package is not.
-- `docs/CORRECTNESS.md` — what is proven, what is tested, and what remains a
-  modeling assumption no proof can close.
+- `src/opt_core/canonical/min_cost_flow.py`: the solver (`solve`, using
+  OR-Tools `SimpleMinCostFlow`), `assignment` as a helper that builds an
+  assignment problem as a flow instance, and `validate`, which checks
+  feasibility: flow conservation, capacities and demand.
+- `src/opt_core/canonical/certificate.py`: `certify`, which checks
+  optimality. It runs Bellman-Ford on the residual network. If there is no
+  negative cycle, the flow is optimal and the node potentials are returned as
+  a certificate that anyone can re-check in O(E). If there is one, the cycle
+  is returned as proof that a cheaper flow exists.
+- `tests/`: tests against hand-computed optima, including a case where one
+  destination is best served from several sources, which a greedy
+  one-source-per-destination heuristic gets wrong.
+- `examples/logistics_transfer/`: an adapter for rebalancing stock between
+  warehouses. `SPEC.md` defines the problem and its reduction to min-cost
+  flow. `providers.py` supplies transport costs from rate cards, a fleet cost
+  per km, OSRM road distances or fixed test values. `solve_transfer.py` runs
+  reduce → solve → certify, then groups the moves into routes. The input data
+  files are not included in this repo.
+- `TASKS.md`: what's next, with acceptance criteria for each item.
 
 ## Development
 
+Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/).
+
 ```sh
 uv sync
-uv run pytest
-uv run ruff check .
-uv run mypy src tests
+./scripts/check.sh   # invariant check, ruff, mypy --strict, pytest
 ```
 
-## Correctness
+## What "correct" means here
 
-There are three distinct grades of "correct" here, and they are not interchangeable:
+There are three separate questions, and only one of them can be proven:
 
-1. **Specification** — is the question well-posed? Writing the spec down is what
-   revealed that "minimise transport cost" alone has the degenerate optimum
-   "move nothing". The spec is the proposition the code is measured against.
-2. **Solver** — `certify()` proves optimality independently of the solver library,
-   via the negative-cycle criterion, and returns node potentials anyone can
-   re-check in O(E). This is the layer where the word "proof" is literally accurate.
-3. **Model** — never provable. Inputs such as a trailing-mean demand rate or a
-   zero-variance safety-stock assumption can be wrong, and a wrong input yields a
-   provably optimal answer to the wrong question. Only fixtures with independently
-   computed answers catch that.
-
-Every solve runs `validate()` and `certify()` — the claim is that each
-recommendation is *proved* optimal, not merely asserted.
+1. **Is the problem stated correctly?** `SPEC.md` writes the objective down.
+   Doing so showed that "minimise transport cost" on its own has a trivial
+   optimum: move nothing. The spec adds a penalty for unmet demand to fix that.
+2. **Is the solution optimal for that problem?** Yes, and this is proven:
+   every solve runs `validate()` and `certify()`, and the certificate does not
+   depend on OR-Tools being right.
+3. **Are the inputs right?** This can't be proven. A demand forecast or
+   safety-stock assumption can be wrong, and then the solver returns the
+   optimal answer to the wrong question. Test fixtures with independently
+   computed answers are the only check.
